@@ -1,10 +1,6 @@
 {
   "name": "fbauto",
   "module": "index.ts",
-  "scripts": {
-    "start": "bun run index.ts",
-    "dev": "bun --hot index.ts"
-  },
   "devDependencies": {
     "@types/bun": "latest"
   },
@@ -12,9 +8,9 @@
     "typescript": "^5"
   },
   "private": true,
-  "type": "module",
-  "dependencies": {
-    "googleapis": "^171.4.0",
-    "openai": "^6.25.0"
-  }
+  "scripts": {
+    "start": "bun run index.ts",
+    "dev": "bun --hot index.ts"
+  },
+  "type": "module"
 }

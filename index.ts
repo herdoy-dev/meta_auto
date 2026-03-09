@@ -1,61 +1,118 @@
-import OpenAI from "openai";
-import { google } from "googleapis";
-import serviceAccount from "./talentz-926b9-3f537bc788c3.json";
-
-const SPREADSHEET_ID = "1RSAVO4AHtkwnEeZIRRGClnNIiB-BHzm9i9GxCc2Fv8E";
-
-const sheetsAuth = new google.auth.JWT({
-  email: serviceAccount.client_email,
-  key: serviceAccount.private_key,
-  scopes: ["https://www.googleapis.com/auth/spreadsheets"],
-});
-const sheets = google.sheets({ version: "v4", auth: sheetsAuth });
-
-const OPENAI_API_KEY = process.env.OPENAI_API_KEY!;
-const FACEBOOK_TOKEN = process.env.FACEBOOK_GRAPH_API_KEY!;
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY!;
+const FACEBOOK_TOKEN = process.env.FACEBOOK_GRAPH_API!;
 const FACEBOOK_PAGE_ID = process.env.FACEBOOK_PAGE_ID!;
-const PORT = Number(process.env.PORT) || 2525;
+const PORT = Number(process.env.PORT) || 8000;
 const POST_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
 
-const openai = new OpenAI({ apiKey: OPENAI_API_KEY });
+const GEMINI_TEXT_MODEL = "gemini-2.0-flash";
+const GEMINI_IMAGE_MODEL = "gemini-2.0-flash-exp-image-generation";
 
-const naturePrompts = [
-  "A cozy cottage nestled in a lush green meadow surrounded by wildflowers and rolling hills, golden hour lighting",
-  "A beautiful wooden house beside a crystal clear lake surrounded by pine trees and mountains, morning mist",
-  "A charming farmhouse in a vast green field with a winding path, blooming cherry blossom trees, and blue sky",
-  "A rustic stone house on a hillside covered in green grass with a river flowing nearby, sunset glow",
-  "A traditional cottage with a thatched roof in an English countryside garden full of roses and lavender",
-  "A modern cabin in a dense forest clearing with sunlight filtering through tall trees and a small stream",
-  "A small house with a red roof surrounded by sunflower fields under a bright blue sky with fluffy clouds",
-  "A peaceful village home surrounded by rice terraces and tropical greenery with misty mountains behind",
-  "A log cabin by a waterfall in an autumn forest with vibrant red, orange, and yellow leaves",
-  "A white Mediterranean house overlooking green vineyards and olive groves with the sea in the distance",
-  "A fairy-tale cottage in a mossy forest with a stone pathway, ferns, and dappled sunlight",
-  "A Scandinavian wooden house in a snowy landscape with northern lights in the sky and pine trees",
-  "A countryside manor surrounded by rolling lavender fields in Provence under a warm sunset",
-  "A bamboo house on stilts beside a calm tropical river with lush jungle vegetation all around",
-  "A hobbit-style earth house built into a green hillside with a round door and flower garden",
+// Farmhouse scene themes to cycle through for variety
+const FARMHOUSE_THEMES = [
+  "A beautiful rustic farmhouse with a lush green vegetable garden in the front yard, rows of tomatoes, lettuce, carrots, and herbs, surrounded by rolling green hills, golden morning sunlight, peaceful countryside",
+  "A charming white farmhouse with a wraparound porch overlooking a vibrant kitchen garden full of fresh vegetables, sunflowers along the fence, green meadows in the background, soft warm light",
+  "A cozy stone cottage farmhouse with an abundant vegetable garden, raised garden beds with cucumbers, peppers, and squash, blooming wildflowers, lush green trees, misty morning atmosphere",
+  "A picturesque red barn farmhouse with a thriving organic vegetable garden, pumpkins, corn, and bean poles, a wooden fence covered in climbing roses, deep green countryside, golden hour lighting",
+  "A dreamy farmhouse surrounded by a beautiful permaculture garden with vegetables and herbs, a small greenhouse, fruit trees in blossom, rolling green pastures, butterflies, serene blue sky",
+  "An idyllic country farmhouse with a sprawling vegetable patch, rows of cabbage, potatoes, and onions, a stone pathway through a flower garden, ancient oak trees, peaceful sunset glow",
+  "A vintage wooden farmhouse with a cottage-style vegetable garden, wicker baskets of freshly picked vegetables, lavender borders, green hills stretching to the horizon, soft diffused morning light",
+  "A Mediterranean-style farmhouse with a terraced vegetable garden growing eggplants, zucchini, and basil, olive trees, climbing grapevines on a pergola, lush green landscape, warm golden light",
+  "A Scandinavian farmhouse with a neat vegetable garden in raised wooden beds, dill, beetroot, and peas growing, wildflower meadow around, birch trees, soft pastel sky, calm and peaceful",
+  "A traditional farmhouse with a backyard vegetable garden bursting with ripe tomatoes, green beans, and fresh herbs, a small pond nearby, weeping willows, dappled sunlight through trees",
+  "A hillside farmhouse overlooking terraced vegetable gardens with leafy greens and root vegetables, morning fog in the valley, emerald green rolling hills, birds in flight, tranquil atmosphere",
+  "A quaint farmhouse with a potager garden arranged in geometric patterns, mixed vegetables and flowers, a cobblestone path, ivy-covered walls, ancient fruit trees, soft ethereal morning light",
 ];
 
-const captionThemes = [
-  "peaceful living in nature",
-  "finding home in the countryside",
-  "the beauty of simple life surrounded by nature",
-  "dreaming of a house in the green fields",
-  "nature is the best neighbor",
-  "where the heart finds peace",
-  "escaping to nature's embrace",
-  "a home wrapped in greenery",
-];
+let themeIndex = 0;
+
+async function geminiGenerateText(systemPrompt: string, userPrompt: string, maxTokens: number = 500): Promise<string> {
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_TEXT_MODEL}:generateContent?key=${GEMINI_API_KEY}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+        generationConfig: { maxOutputTokens: maxTokens },
+      }),
+    },
+  );
+  const data = (await res.json()) as any;
+  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+  if (!text) throw new Error(`No content returned from Gemini: ${JSON.stringify(data)}`);
+  return text;
+}
+
+async function geminiGenerateImage(prompt: string): Promise<Buffer> {
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_IMAGE_MODEL}:generateContent?key=${GEMINI_API_KEY}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        generationConfig: {
+          responseModalities: ["IMAGE", "TEXT"],
+        },
+      }),
+    },
+  );
+  const data = (await res.json()) as any;
+  const parts = data?.candidates?.[0]?.content?.parts;
+  if (!parts) throw new Error(`No image returned from Gemini: ${JSON.stringify(data)}`);
+  const imagePart = parts.find((p: any) => p.inlineData?.mimeType?.startsWith("image/"));
+  if (!imagePart) throw new Error(`No image part in Gemini response`);
+  return Buffer.from(imagePart.inlineData.data, "base64");
+}
 
 let postCount = 0;
 let lastPostTime: string | null = null;
 let isPosting = false;
 
+function pickTheme(): string {
+  const theme = FARMHOUSE_THEMES[themeIndex % FARMHOUSE_THEMES.length]!;
+  themeIndex++;
+  return theme;
+}
+
+async function generateFarmhouseImage(theme: string): Promise<Buffer> {
+  console.log(`[Image] Generating farmhouse scene...`);
+
+  const imageBuffer = await geminiGenerateImage(
+    `${theme}. Ultra realistic photography, high resolution, eye-relaxing green nature tones, no text, no words, no letters, no watermarks, no people. Professional landscape photography, sharp details, vibrant natural colors, 4K quality.`,
+  );
+
+  console.log(`[Image] Farmhouse image generated (${(imageBuffer.length / 1024).toFixed(0)} KB)`);
+  return imageBuffer;
+}
+
+async function generateFarmhouseCaption(theme: string): Promise<string> {
+  console.log(`[AI] Generating farmhouse caption...`);
+
+  const text = await geminiGenerateText(
+    "You are a peaceful countryside living and gardening Facebook page content creator. You write calming, inspiring posts about farmhouse life, vegetable gardening, and connecting with nature.",
+    `Write an engaging Facebook post inspired by this farmhouse scene:
+
+"${theme}"
+
+Rules:
+- Write 3-5 sentences about the beauty of farmhouse living, growing your own vegetables, and the peace of nature
+- Make it calming, warm, and inspiring
+- Talk about specific vegetables or garden elements mentioned in the scene
+- Add 5-8 relevant hashtags at the end on a new line (like #FarmhouseLife #VegetableGarden #GreenLiving #CountrysideLiving #GardenInspiration #OrganicGardening #NaturePeace #FarmToTable)
+- Do NOT use any emojis
+- Do NOT include any URLs
+- Write in a warm, peaceful, and inviting tone
+- Start with a calming or inspiring opening line`,
+    500,
+  );
+  return text;
+}
+
 async function getPageAccessToken(): Promise<string> {
-  // Get page-specific access token from user token
   const res = await fetch(
-    `https://graph.facebook.com/v22.0/${FACEBOOK_PAGE_ID}?fields=access_token&access_token=${FACEBOOK_TOKEN}`
+    `https://graph.facebook.com/v22.0/${FACEBOOK_PAGE_ID}?fields=access_token&access_token=${FACEBOOK_TOKEN}`,
   );
   const data = (await res.json()) as any;
 
@@ -73,91 +130,30 @@ async function getPageAccessToken(): Promise<string> {
   return FACEBOOK_TOKEN;
 }
 
-async function generateImage(size: "1792x1024" | "1024x1792"): Promise<string> {
-  const prompt =
-    naturePrompts[Math.floor(Math.random() * naturePrompts.length)];
-  console.log(`[Image] Generating with prompt: "${prompt}"`);
-
-  const response = await openai.images.generate({
-    model: "dall-e-3",
-    prompt: `Beautiful nature photography style: ${prompt}. Photorealistic, high quality, 4K, vivid colors.`,
-    n: 1,
-    size: size,
-    quality: "hd",
-    style: "natural",
-  });
-
-  const imageUrl = response.data?.[0]?.url;
-  if (!imageUrl) throw new Error("No image URL returned from OpenAI");
-  console.log(`[Image] Generated successfully`);
-  return imageUrl;
-}
-
-async function generateCaption(): Promise<string> {
-  const theme =
-    captionThemes[Math.floor(Math.random() * captionThemes.length)];
-
-  const response = await openai.chat.completions.create({
-    model: "gpt-4o-mini",
-    messages: [
-      {
-        role: "system",
-        content:
-          "You are a social media content creator for a nature-themed Facebook page. Write engaging, warm, and inspiring captions.",
-      },
-      {
-        role: "user",
-        content: `Write a short Facebook post caption (2-3 sentences max) about "${theme}". Then add 8-12 relevant hashtags on a new line. Hashtags should include #nature #home #greenery #peaceful and other related ones. Do not use any emojis. Just plain text and hashtags.`,
-      },
-    ],
-    max_tokens: 300,
-  });
-
-  const caption = response.choices[0]?.message?.content?.trim();
-  if (!caption) throw new Error("No caption returned from OpenAI");
-  return caption;
-}
-
 async function postToFacebook(
   pageId: string,
   pageAccessToken: string,
-  imageUrl: string,
-  caption: string
+  imageBuffer: Buffer,
+  caption: string,
 ): Promise<any> {
-  // Download image first then upload as multipart form data
-  console.log(`[Upload] Downloading generated image...`);
-  const imageRes = await fetch(imageUrl);
-  const imageBlob = await imageRes.blob();
-
+  console.log(`[Upload] Uploading image to Facebook...`);
   const formData = new FormData();
-  formData.append("source", new File([imageBlob], "nature.png", { type: "image/png" }));
+  formData.append(
+    "source",
+    new File([imageBuffer], "farmhouse.jpg", { type: "image/jpeg" }),
+  );
   formData.append("message", caption);
   formData.append("access_token", pageAccessToken);
 
-  const res = await fetch(
-    `https://graph.facebook.com/v22.0/${pageId}/photos`,
-    {
-      method: "POST",
-      body: formData,
-    }
-  );
+  const res = await fetch(`https://graph.facebook.com/v22.0/${pageId}/photos`, {
+    method: "POST",
+    body: formData,
+  });
   const data = (await res.json()) as any;
   if (data.error) {
     throw new Error(`Facebook post error: ${data.error.message}`);
   }
   return data;
-}
-
-async function saveToSheet(postId: string, caption: string, imageUrl: string) {
-  await sheets.spreadsheets.values.append({
-    spreadsheetId: SPREADSHEET_ID,
-    range: "Sheet1!A:D",
-    valueInputOption: "USER_ENTERED",
-    requestBody: {
-      values: [[postId, caption, imageUrl, new Date().toISOString()]],
-    },
-  });
-  console.log(`[Sheet] Post saved to Google Sheet`);
 }
 
 async function createAndPublishPost() {
@@ -169,20 +165,28 @@ async function createAndPublishPost() {
 
   try {
     console.log(`\n${"=".repeat(50)}`);
-    console.log(`[Post #${postCount + 1}] Starting at ${new Date().toLocaleString()}`);
+    console.log(
+      `[Post #${postCount + 1}] Starting at ${new Date().toLocaleString()}`,
+    );
 
-    const pageAccessToken = await getPageAccessToken();
-    console.log(`[Page] ID: ${FACEBOOK_PAGE_ID}`);
+    const theme = pickTheme();
+    console.log(`[Theme] ${theme.substring(0, 80)}...`);
 
-    const imageSize = postCount % 2 === 0 ? "1792x1024" : "1024x1792";
-    const [imageUrl, caption] = await Promise.all([
-      generateImage(imageSize),
-      generateCaption(),
+    // Generate image, caption, and get page token in parallel
+    const [imageBuffer, caption, pageAccessToken] = await Promise.all([
+      generateFarmhouseImage(theme),
+      generateFarmhouseCaption(theme),
+      getPageAccessToken(),
     ]);
 
     console.log(`[Caption] ${caption.substring(0, 100)}...`);
 
-    const result = await postToFacebook(FACEBOOK_PAGE_ID, pageAccessToken, imageUrl, caption);
+    const result = await postToFacebook(
+      FACEBOOK_PAGE_ID,
+      pageAccessToken,
+      imageBuffer,
+      caption,
+    );
     postCount++;
     lastPostTime = new Date().toISOString();
 
@@ -190,9 +194,7 @@ async function createAndPublishPost() {
     console.log(`[Success] Post published! Post ID: ${postId}`);
     console.log(`[Stats] Total posts: ${postCount}`);
 
-    await saveToSheet(postId, caption, imageUrl);
-
-    console.log(`[Next] Next post in 20 minutes`);
+    console.log(`[Next] Next post in 30 minutes`);
     console.log(`${"=".repeat(50)}\n`);
   } catch (error: any) {
     console.error(`[Error] Failed to create post: ${error.message}`);
@@ -202,10 +204,10 @@ async function createAndPublishPost() {
 }
 
 // Start the auto-posting loop
-console.log("Starting Facebook Auto Poster...");
+console.log("Starting Farmhouse & Garden Auto Poster...");
 console.log(`Posting every ${POST_INTERVAL_MS / 60000} minutes`);
 
-// Post immediately on start, then every 20 minutes
+// Post immediately on start, then every 30 minutes
 createAndPublishPost();
 setInterval(createAndPublishPost, POST_INTERVAL_MS);
 
@@ -214,8 +216,8 @@ Bun.serve({
   port: PORT,
   routes: {
     "/": new Response(
-      JSON.stringify({ status: "Facebook Auto Poster is running" }),
-      { headers: { "Content-Type": "application/json" } }
+      JSON.stringify({ status: "Farmhouse & Garden Auto Poster is running" }),
+      { headers: { "Content-Type": "application/json" } },
     ),
     "/status": {
       GET: () => {
@@ -225,6 +227,8 @@ Bun.serve({
           lastPostTime,
           nextPostIn: `${Math.round(POST_INTERVAL_MS / 60000)} minutes`,
           isCurrentlyPosting: isPosting,
+          currentThemeIndex: themeIndex,
+          totalThemes: FARMHOUSE_THEMES.length,
         });
       },
     },
