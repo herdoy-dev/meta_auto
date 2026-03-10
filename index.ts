@@ -1,13 +1,27 @@
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY!;
+const PEXELS_API_KEY = process.env.PIXELS_API_KEY!;
+const OPENAI_API_KEY = process.env.OPENAI_API_KEY!;
 const FACEBOOK_TOKEN = process.env.FACEBOOK_GRAPH_API!;
 const FACEBOOK_PAGE_ID = process.env.FACEBOOK_PAGE_ID!;
 const PORT = Number(process.env.PORT) || 8000;
 const POST_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
 
-const GEMINI_TEXT_MODEL = "gemini-2.0-flash";
-const GEMINI_IMAGE_MODEL = "gemini-2.0-flash-exp-image-generation";
+// Farmhouse search queries to cycle through for variety
+const FARMHOUSE_QUERIES = [
+  "rustic farmhouse vegetable garden",
+  "farmhouse kitchen garden sunlight",
+  "stone cottage garden vegetables",
+  "red barn organic garden",
+  "farmhouse permaculture garden greenhouse",
+  "country farmhouse vegetable patch sunset",
+  "vintage farmhouse cottage garden",
+  "mediterranean farmhouse terraced garden",
+  "scandinavian farmhouse raised garden beds",
+  "traditional farmhouse backyard garden",
+  "hillside farmhouse terraced vegetables",
+  "quaint farmhouse potager garden",
+];
 
-// Farmhouse scene themes to cycle through for variety
+// Farmhouse scene themes for caption generation
 const FARMHOUSE_THEMES = [
   "A beautiful rustic farmhouse with a lush green vegetable garden in the front yard, rows of tomatoes, lettuce, carrots, and herbs, surrounded by rolling green hills, golden morning sunlight, peaceful countryside",
   "A charming white farmhouse with a wraparound porch overlooking a vibrant kitchen garden full of fresh vegetables, sunflowers along the fence, green meadows in the background, soft warm light",
@@ -25,72 +39,74 @@ const FARMHOUSE_THEMES = [
 
 let themeIndex = 0;
 
-async function geminiGenerateText(systemPrompt: string, userPrompt: string, maxTokens: number = 500): Promise<string> {
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_TEXT_MODEL}:generateContent?key=${GEMINI_API_KEY}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-        generationConfig: { maxOutputTokens: maxTokens },
-      }),
+async function openaiGenerateText(systemPrompt: string, userPrompt: string, maxTokens: number = 500): Promise<string> {
+  const res = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${OPENAI_API_KEY}`,
     },
-  );
+    body: JSON.stringify({
+      model: "gpt-4o-mini",
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt },
+      ],
+      max_tokens: maxTokens,
+    }),
+  });
   const data = (await res.json()) as any;
-  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-  if (!text) throw new Error(`No content returned from Gemini: ${JSON.stringify(data)}`);
+  const text = data?.choices?.[0]?.message?.content?.trim();
+  if (!text) throw new Error(`No content returned from OpenAI: ${JSON.stringify(data)}`);
   return text;
 }
 
-async function geminiGenerateImage(prompt: string): Promise<Buffer> {
+async function pexelsSearchImage(query: string): Promise<Buffer> {
   const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_IMAGE_MODEL}:generateContent?key=${GEMINI_API_KEY}`,
+    `https://api.pexels.com/v1/search?query=${encodeURIComponent(query)}&per_page=15&orientation=landscape`,
     {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ role: "user", parts: [{ text: prompt }] }],
-        generationConfig: {
-          responseModalities: ["IMAGE", "TEXT"],
-        },
-      }),
+      headers: { Authorization: PEXELS_API_KEY },
     },
   );
   const data = (await res.json()) as any;
-  const parts = data?.candidates?.[0]?.content?.parts;
-  if (!parts) throw new Error(`No image returned from Gemini: ${JSON.stringify(data)}`);
-  const imagePart = parts.find((p: any) => p.inlineData?.mimeType?.startsWith("image/"));
-  if (!imagePart) throw new Error(`No image part in Gemini response`);
-  return Buffer.from(imagePart.inlineData.data, "base64");
+  if (!data.photos || data.photos.length === 0) {
+    throw new Error(`No photos found on Pexels for: ${query}`);
+  }
+
+  // Pick a random photo from results for variety
+  const photo = data.photos[Math.floor(Math.random() * data.photos.length)];
+  const imageUrl = photo.src.large2x || photo.src.large || photo.src.original;
+  console.log(`[Image] Downloading from Pexels: ${photo.photographer} - ${imageUrl.substring(0, 80)}...`);
+
+  const imageRes = await fetch(imageUrl);
+  if (!imageRes.ok) throw new Error(`Failed to download image: ${imageRes.status}`);
+  const arrayBuffer = await imageRes.arrayBuffer();
+  return Buffer.from(arrayBuffer);
 }
 
 let postCount = 0;
 let lastPostTime: string | null = null;
 let isPosting = false;
 
-function pickTheme(): string {
-  const theme = FARMHOUSE_THEMES[themeIndex % FARMHOUSE_THEMES.length]!;
+function pickTheme(): { query: string; theme: string } {
+  const idx = themeIndex % FARMHOUSE_THEMES.length;
+  const theme = FARMHOUSE_THEMES[idx]!;
+  const query = FARMHOUSE_QUERIES[idx]!;
   themeIndex++;
-  return theme;
+  return { query, theme };
 }
 
-async function generateFarmhouseImage(theme: string): Promise<Buffer> {
-  console.log(`[Image] Generating farmhouse scene...`);
-
-  const imageBuffer = await geminiGenerateImage(
-    `${theme}. Ultra realistic photography, high resolution, eye-relaxing green nature tones, no text, no words, no letters, no watermarks, no people. Professional landscape photography, sharp details, vibrant natural colors, 4K quality.`,
-  );
-
-  console.log(`[Image] Farmhouse image generated (${(imageBuffer.length / 1024).toFixed(0)} KB)`);
+async function fetchFarmhouseImage(query: string): Promise<Buffer> {
+  console.log(`[Image] Searching Pexels for: ${query}`);
+  const imageBuffer = await pexelsSearchImage(query);
+  console.log(`[Image] Farmhouse image fetched (${(imageBuffer.length / 1024).toFixed(0)} KB)`);
   return imageBuffer;
 }
 
 async function generateFarmhouseCaption(theme: string): Promise<string> {
-  console.log(`[AI] Generating farmhouse caption...`);
+  console.log(`[AI] Generating farmhouse caption with OpenAI...`);
 
-  const text = await geminiGenerateText(
+  const text = await openaiGenerateText(
     "You are a peaceful countryside living and gardening Facebook page content creator. You write calming, inspiring posts about farmhouse life, vegetable gardening, and connecting with nature.",
     `Write an engaging Facebook post inspired by this farmhouse scene:
 
@@ -169,12 +185,12 @@ async function createAndPublishPost() {
       `[Post #${postCount + 1}] Starting at ${new Date().toLocaleString()}`,
     );
 
-    const theme = pickTheme();
+    const { query, theme } = pickTheme();
     console.log(`[Theme] ${theme.substring(0, 80)}...`);
 
-    // Generate image, caption, and get page token in parallel
+    // Fetch image, generate caption, and get page token in parallel
     const [imageBuffer, caption, pageAccessToken] = await Promise.all([
-      generateFarmhouseImage(theme),
+      fetchFarmhouseImage(query),
       generateFarmhouseCaption(theme),
       getPageAccessToken(),
     ]);
