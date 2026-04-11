@@ -12,5 +12,9 @@
     "start": "bun run index.ts",
     "dev": "bun --hot index.ts"
   },
-  "type": "module"
+  "type": "module",
+  "dependencies": {
+    "@napi-rs/canvas": "^0.1.97",
+    "fast-xml-parser": "^5.5.11"
+  }
 }

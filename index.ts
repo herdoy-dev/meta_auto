@@ -1,45 +1,221 @@
-const PEXELS_API_KEY = process.env.PIXELS_API_KEY!;
+import { XMLParser } from "fast-xml-parser";
+import { createCanvas, loadImage, GlobalFonts, type SKRSContext2D } from "@napi-rs/canvas";
+
+const FONT_CANDIDATES_REGULAR = [
+  "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+  "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+  "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+];
+const FONT_CANDIDATES_BOLD = [
+  "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+  "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+  "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+];
+
+function registerFirstAvailable(paths: string[], family: string, weight: number): boolean {
+  for (const p of paths) {
+    if (Bun.file(p).size > 0) {
+      try {
+        GlobalFonts.registerFromPath(p, family);
+        console.log(`[Font] Registered ${family} (${weight}) from ${p}`);
+        return true;
+      } catch (err) {
+        console.warn(`[Font] Failed to register ${p}: ${(err as Error).message}`);
+      }
+    }
+  }
+  return false;
+}
+
+const FONT_FAMILY = "HKSans";
+registerFirstAvailable(FONT_CANDIDATES_REGULAR, FONT_FAMILY, 400);
+registerFirstAvailable(FONT_CANDIDATES_BOLD, FONT_FAMILY + "Bold", 700);
+
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY!;
 const FACEBOOK_TOKEN = process.env.FACEBOOK_GRAPH_API!;
 const FACEBOOK_PAGE_ID = process.env.FACEBOOK_PAGE_ID!;
 const PORT = Number(process.env.PORT) || 8000;
-const POST_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
+const POST_INTERVAL_MS = 20 * 60 * 1000;
+const POSTED_DB_PATH = "posted-links.json";
 
-// Farmhouse search queries to cycle through for variety
-const FARMHOUSE_QUERIES = [
-  "rustic farmhouse vegetable garden",
-  "farmhouse kitchen garden sunlight",
-  "stone cottage garden vegetables",
-  "red barn organic garden",
-  "farmhouse permaculture garden greenhouse",
-  "country farmhouse vegetable patch sunset",
-  "vintage farmhouse cottage garden",
-  "mediterranean farmhouse terraced garden",
-  "scandinavian farmhouse raised garden beds",
-  "traditional farmhouse backyard garden",
-  "hillside farmhouse terraced vegetables",
-  "quaint farmhouse potager garden",
+type Category = "politics" | "sports" | "trending";
+
+interface Feed {
+  url: string;
+  category: Category;
+  weight: number;
+}
+
+const FEEDS: Feed[] = [
+  { url: "https://moxie.foxnews.com/google-publisher/politics.xml", category: "politics", weight: 3 },
+  { url: "https://feeds.bbci.co.uk/news/politics/rss.xml", category: "politics", weight: 2 },
+  { url: "https://moxie.foxnews.com/google-publisher/sports.xml", category: "sports", weight: 2 },
+  { url: "https://feeds.bbci.co.uk/sport/rss.xml", category: "sports", weight: 2 },
+  { url: "https://moxie.foxnews.com/google-publisher/latest.xml", category: "trending", weight: 2 },
+  { url: "https://feeds.bbci.co.uk/news/rss.xml", category: "trending", weight: 1 },
+  { url: "http://rss.cnn.com/rss/cnn_topstories.rss", category: "trending", weight: 1 },
+  { url: "http://rss.cnn.com/rss/edition_world.rss", category: "trending", weight: 1 },
 ];
 
-// Farmhouse scene themes for caption generation
-const FARMHOUSE_THEMES = [
-  "A beautiful rustic farmhouse with a lush green vegetable garden in the front yard, rows of tomatoes, lettuce, carrots, and herbs, surrounded by rolling green hills, golden morning sunlight, peaceful countryside",
-  "A charming white farmhouse with a wraparound porch overlooking a vibrant kitchen garden full of fresh vegetables, sunflowers along the fence, green meadows in the background, soft warm light",
-  "A cozy stone cottage farmhouse with an abundant vegetable garden, raised garden beds with cucumbers, peppers, and squash, blooming wildflowers, lush green trees, misty morning atmosphere",
-  "A picturesque red barn farmhouse with a thriving organic vegetable garden, pumpkins, corn, and bean poles, a wooden fence covered in climbing roses, deep green countryside, golden hour lighting",
-  "A dreamy farmhouse surrounded by a beautiful permaculture garden with vegetables and herbs, a small greenhouse, fruit trees in blossom, rolling green pastures, butterflies, serene blue sky",
-  "An idyllic country farmhouse with a sprawling vegetable patch, rows of cabbage, potatoes, and onions, a stone pathway through a flower garden, ancient oak trees, peaceful sunset glow",
-  "A vintage wooden farmhouse with a cottage-style vegetable garden, wicker baskets of freshly picked vegetables, lavender borders, green hills stretching to the horizon, soft diffused morning light",
-  "A Mediterranean-style farmhouse with a terraced vegetable garden growing eggplants, zucchini, and basil, olive trees, climbing grapevines on a pergola, lush green landscape, warm golden light",
-  "A Scandinavian farmhouse with a neat vegetable garden in raised wooden beds, dill, beetroot, and peas growing, wildflower meadow around, birch trees, soft pastel sky, calm and peaceful",
-  "A traditional farmhouse with a backyard vegetable garden bursting with ripe tomatoes, green beans, and fresh herbs, a small pond nearby, weeping willows, dappled sunlight through trees",
-  "A hillside farmhouse overlooking terraced vegetable gardens with leafy greens and root vegetables, morning fog in the valley, emerald green rolling hills, birds in flight, tranquil atmosphere",
-  "A quaint farmhouse with a potager garden arranged in geometric patterns, mixed vegetables and flowers, a cobblestone path, ivy-covered walls, ancient fruit trees, soft ethereal morning light",
-];
+interface NewsItem {
+  title: string;
+  description: string;
+  link: string;
+  imageUrl: string;
+  category: Category;
+  source: string;
+  pubDate: number;
+}
 
-let themeIndex = 0;
+const parser = new XMLParser({
+  ignoreAttributes: false,
+  attributeNamePrefix: "@_",
+  cdataPropName: "__cdata",
+  textNodeName: "#text",
+  processEntities: false,
+});
 
-async function openaiGenerateText(systemPrompt: string, userPrompt: string, maxTokens: number = 500): Promise<string> {
+function textOf(node: any): string {
+  if (node == null) return "";
+  if (typeof node === "string") return node;
+  if (typeof node === "number") return String(node);
+  if (node.__cdata) return String(node.__cdata);
+  if (node["#text"]) return String(node["#text"]);
+  return "";
+}
+
+function cleanText(text: string): string {
+  return text
+    .replace(/<[^>]*>/g, "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function firstUrlFromMediaNode(node: any): string {
+  if (!node) return "";
+  const arr = Array.isArray(node) ? node : [node];
+  for (const m of arr) {
+    const url = m?.["@_url"];
+    if (url) return url;
+  }
+  return "";
+}
+
+function extractImageUrl(item: any): string {
+  const thumb = firstUrlFromMediaNode(item["media:thumbnail"]);
+  if (thumb) return upgradeImage(thumb);
+
+  const content = firstUrlFromMediaNode(item["media:content"]);
+  if (content) return upgradeImage(content);
+
+  const enclosure = item.enclosure;
+  if (enclosure) {
+    const arr = Array.isArray(enclosure) ? enclosure : [enclosure];
+    for (const e of arr) {
+      const type = e["@_type"] || "";
+      const url = e["@_url"] || "";
+      if (url && (type.startsWith("image/") || /\.(jpe?g|png|webp)(\?|$)/i.test(url))) {
+        return upgradeImage(url);
+      }
+    }
+  }
+
+  const desc = textOf(item.description);
+  const htmlMatch = desc.match(/<img[^>]+src=["']([^"']+)["']/i);
+  if (htmlMatch?.[1]) return upgradeImage(htmlMatch[1]);
+
+  return "";
+}
+
+function upgradeImage(url: string): string {
+  return url.replace(
+    /(ichef\.bbci\.co\.uk\/[^/]+\/[^/]+\/)\d+(\/)/,
+    "$11024$2",
+  );
+}
+
+async function fetchFeed(feed: Feed): Promise<NewsItem[]> {
+  try {
+    const res = await fetch(feed.url, {
+      headers: { "User-Agent": "Mozilla/5.0 (HK Media Auto Poster)" },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const xml = await res.text();
+    const parsed = parser.parse(xml);
+    const channel = parsed?.rss?.channel;
+    if (!channel) return [];
+    const sourceName = cleanText(textOf(channel.title)) || new URL(feed.url).hostname;
+    const items = Array.isArray(channel.item) ? channel.item : channel.item ? [channel.item] : [];
+
+    return items
+      .map((item: any): NewsItem | null => {
+        const title = cleanText(textOf(item.title));
+        const description = cleanText(textOf(item.description));
+        const link = textOf(item.link);
+        const imageUrl = extractImageUrl(item);
+        const pubDate = Date.parse(textOf(item.pubDate) || "") || Date.now();
+        if (!title || !link || !imageUrl) return null;
+        return { title, description, link, imageUrl, category: feed.category, source: sourceName, pubDate };
+      })
+      .filter((x: NewsItem | null): x is NewsItem => x !== null);
+  } catch (err) {
+    console.warn(`[RSS] ${feed.url} failed: ${(err as Error).message}`);
+    return [];
+  }
+}
+
+async function fetchAllNews(): Promise<NewsItem[]> {
+  const results = await Promise.all(FEEDS.map(fetchFeed));
+  const all: NewsItem[] = [];
+  for (let i = 0; i < results.length; i++) {
+    const feed = FEEDS[i]!;
+    for (const item of results[i]!) {
+      for (let w = 0; w < feed.weight; w++) all.push(item);
+    }
+  }
+  return all;
+}
+
+async function loadPostedLinks(): Promise<Set<string>> {
+  try {
+    const file = Bun.file(POSTED_DB_PATH);
+    if (!(await file.exists())) return new Set();
+    const arr = (await file.json()) as string[];
+    return new Set(arr);
+  } catch {
+    return new Set();
+  }
+}
+
+async function savePostedLinks(set: Set<string>): Promise<void> {
+  const arr = [...set].slice(-500);
+  await Bun.write(POSTED_DB_PATH, JSON.stringify(arr));
+}
+
+const postedLinks = await loadPostedLinks();
+
+function pickNewsItem(items: NewsItem[]): NewsItem | null {
+  const fresh = items.filter((i) => !postedLinks.has(i.link));
+  if (fresh.length === 0) return null;
+
+  const keyPoliticians =
+    /\b(trump|biden|harris|vance|obama|putin|zelensky|netanyahu|macron|starmer|xi jinping|musk)\b/i;
+  const politicianMatches = fresh.filter((i) => keyPoliticians.test(i.title + " " + i.description));
+  if (politicianMatches.length > 0 && Math.random() < 0.7) {
+    return politicianMatches[Math.floor(Math.random() * politicianMatches.length)]!;
+  }
+
+  return fresh[Math.floor(Math.random() * fresh.length)]!;
+}
+
+async function openaiGenerateText(systemPrompt: string, userPrompt: string, maxTokens = 500): Promise<string> {
   const res = await fetch("https://api.openai.com/v1/chat/completions", {
     method: "POST",
     headers: {
@@ -61,69 +237,176 @@ async function openaiGenerateText(systemPrompt: string, userPrompt: string, maxT
   return text;
 }
 
-async function pexelsSearchImage(query: string): Promise<Buffer> {
-  const res = await fetch(
-    `https://api.pexels.com/v1/search?query=${encodeURIComponent(query)}&per_page=15&orientation=landscape`,
-    {
-      headers: { Authorization: PEXELS_API_KEY },
-    },
-  );
-  const data = (await res.json()) as any;
-  if (!data.photos || data.photos.length === 0) {
-    throw new Error(`No photos found on Pexels for: ${query}`);
-  }
+async function generateNewsCaption(item: NewsItem): Promise<string> {
+  const categoryHints: Record<Category, string> = {
+    politics: "political news (U.S. politics, Trump, world leaders, elections, policy)",
+    sports: "sports news (football, NFL, NBA, soccer, tennis, major tournaments)",
+    trending: "viral trending news and current events",
+  };
 
-  // Pick a random photo from results for variety
-  const photo = data.photos[Math.floor(Math.random() * data.photos.length)];
-  const imageUrl = photo.src.large2x || photo.src.large || photo.src.original;
-  console.log(`[Image] Downloading from Pexels: ${photo.photographer} - ${imageUrl.substring(0, 80)}...`);
+  return await openaiGenerateText(
+    "You are a social media editor for HK Media, a Facebook news page covering breaking politics (especially Trump and major world politicians), sports, and viral trending stories. You write punchy, attention-grabbing posts that feel like real news-page content, not AI-generated fluff.",
+    `Write a Facebook post about this ${categoryHints[item.category]} story from ${item.source}:
 
-  const imageRes = await fetch(imageUrl);
-  if (!imageRes.ok) throw new Error(`Failed to download image: ${imageRes.status}`);
-  const arrayBuffer = await imageRes.arrayBuffer();
-  return Buffer.from(arrayBuffer);
-}
-
-let postCount = 0;
-let lastPostTime: string | null = null;
-let isPosting = false;
-
-function pickTheme(): { query: string; theme: string } {
-  const idx = themeIndex % FARMHOUSE_THEMES.length;
-  const theme = FARMHOUSE_THEMES[idx]!;
-  const query = FARMHOUSE_QUERIES[idx]!;
-  themeIndex++;
-  return { query, theme };
-}
-
-async function fetchFarmhouseImage(query: string): Promise<Buffer> {
-  console.log(`[Image] Searching Pexels for: ${query}`);
-  const imageBuffer = await pexelsSearchImage(query);
-  console.log(`[Image] Farmhouse image fetched (${(imageBuffer.length / 1024).toFixed(0)} KB)`);
-  return imageBuffer;
-}
-
-async function generateFarmhouseCaption(theme: string): Promise<string> {
-  console.log(`[AI] Generating farmhouse caption with OpenAI...`);
-
-  const text = await openaiGenerateText(
-    "You are a peaceful countryside living and gardening Facebook page content creator. You write calming, inspiring posts about farmhouse life, vegetable gardening, and connecting with nature.",
-    `Write an engaging Facebook post inspired by this farmhouse scene:
-
-"${theme}"
+HEADLINE: ${item.title}
+SUMMARY: ${item.description || "(no summary provided)"}
 
 Rules:
-- Write 3-5 sentences about the beauty of farmhouse living, growing your own vegetables, and the peace of nature
-- Make it calming, warm, and inspiring
-- Talk about specific vegetables or garden elements mentioned in the scene
-- Add 5-8 relevant hashtags at the end on a new line (like #FarmhouseLife #VegetableGarden #GreenLiving #CountrysideLiving #GardenInspiration #OrganicGardening #NaturePeace #FarmToTable)
+- Open with a bold, punchy hook (question, stat, or bold statement)
+- 3-5 sentences faithfully conveying the news — do NOT invent facts beyond the headline and summary
+- Neutral, journalistic tone but engaging and conversational
+- End with 6-9 relevant hashtags on a new line (mix broad and specific: #BreakingNews #Politics #Trump #Sports #Viral #WorldNews etc.)
 - Do NOT use any emojis
 - Do NOT include any URLs
-- Write in a warm, peaceful, and inviting tone
-- Start with a calming or inspiring opening line`,
+- Do NOT start with "Breaking:" literally — use varied openers across posts
+- Keep it under 120 words total (excluding hashtags)`,
     500,
   );
-  return text;
+}
+
+function wrapText(ctx: SKRSContext2D, text: string, maxWidth: number, maxLines: number): string[] {
+  const words = text.split(/\s+/).filter(Boolean);
+  const lines: string[] = [];
+  let current = "";
+  for (const word of words) {
+    const test = current ? current + " " + word : word;
+    if (ctx.measureText(test).width > maxWidth && current) {
+      lines.push(current);
+      current = word;
+    } else {
+      current = test;
+    }
+  }
+  if (current) lines.push(current);
+  if (lines.length > maxLines) {
+    const kept = lines.slice(0, maxLines);
+    kept[maxLines - 1] = kept[maxLines - 1]!.replace(/[\s,.;:!?-]+$/, "") + "...";
+    return kept;
+  }
+  return lines;
+}
+
+const CATEGORY_COLORS: Record<Category, string> = {
+  politics: "#dc2626",
+  sports: "#059669",
+  trending: "#f59e0b",
+};
+
+const CATEGORY_LABELS: Record<Category, string> = {
+  politics: "POLITICS",
+  sports: "SPORTS",
+  trending: "BREAKING",
+};
+
+async function createNewsThumbnail(imageBuffer: Buffer, item: NewsItem): Promise<Buffer> {
+  const W = 1200;
+  const H = 630;
+  const canvas = createCanvas(W, H);
+  const ctx = canvas.getContext("2d");
+
+  const img = await loadImage(imageBuffer);
+  const scale = Math.max(W / img.width, H / img.height);
+  const sw = W / scale;
+  const sh = H / scale;
+  const sx = (img.width - sw) / 2;
+  const sy = (img.height - sh) / 2;
+  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, W, H);
+
+  const topGrad = ctx.createLinearGradient(0, 0, 0, 160);
+  topGrad.addColorStop(0, "rgba(0,0,0,0.75)");
+  topGrad.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = topGrad;
+  ctx.fillRect(0, 0, W, 160);
+
+  const bottomGrad = ctx.createLinearGradient(0, H * 0.25, 0, H);
+  bottomGrad.addColorStop(0, "rgba(0,0,0,0)");
+  bottomGrad.addColorStop(0.55, "rgba(0,0,0,0.75)");
+  bottomGrad.addColorStop(1, "rgba(0,0,0,0.95)");
+  ctx.fillStyle = bottomGrad;
+  ctx.fillRect(0, 0, W, H);
+
+  const tagLabel = CATEGORY_LABELS[item.category];
+  const tagColor = CATEGORY_COLORS[item.category];
+  ctx.font = "800 26px HKSansBold";
+  const tagTextWidth = ctx.measureText(tagLabel).width;
+  const tagPadX = 22;
+  const tagPadY = 14;
+  const tagH = 48;
+  const tagW = tagTextWidth + tagPadX * 2;
+  ctx.fillStyle = tagColor;
+  ctx.fillRect(50, 50, tagW, tagH);
+  ctx.fillStyle = "#ffffff";
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "left";
+  ctx.fillText(tagLabel, 50 + tagPadX, 50 + tagH / 2 + 1);
+
+  ctx.font = "900 34px HKSansBold";
+  ctx.textAlign = "right";
+  ctx.fillStyle = "#ffffff";
+  ctx.shadowColor = "rgba(0,0,0,0.8)";
+  ctx.shadowBlur = 6;
+  ctx.fillText("HK MEDIA", W - 50, 50 + tagH / 2 + 1);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = tagColor;
+  ctx.fillRect(50, H - 240, 90, 6);
+
+  const padding = 50;
+  const maxTextWidth = W - padding * 2;
+
+  let fontSize = 58;
+  let lines: string[] = [];
+  for (fontSize = 58; fontSize >= 38; fontSize -= 4) {
+    ctx.font = `900 ${fontSize}px HKSansBold`;
+    lines = wrapText(ctx, item.title, maxTextWidth, 4);
+    if (lines.length <= 3 || fontSize <= 42) break;
+  }
+  ctx.font = `900 ${fontSize}px HKSansBold`;
+
+  const lineHeight = Math.round(fontSize * 1.15);
+  const blockHeight = lines.length * lineHeight;
+  const sourceGap = 32;
+  const sourceFontSize = 22;
+  const totalBlockHeight = blockHeight + sourceGap + sourceFontSize;
+  let textY = H - 70 - totalBlockHeight + lineHeight;
+
+  ctx.textAlign = "left";
+  ctx.textBaseline = "alphabetic";
+  ctx.fillStyle = "#ffffff";
+  ctx.shadowColor = "rgba(0,0,0,0.95)";
+  ctx.shadowBlur = 10;
+  ctx.shadowOffsetY = 2;
+  for (const line of lines) {
+    ctx.fillText(line, padding, textY);
+    textY += lineHeight;
+  }
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
+
+  ctx.font = `600 ${sourceFontSize}px HKSansBold`;
+  ctx.fillStyle = "rgba(255,255,255,0.75)";
+  const sourceLabel = item.source.toUpperCase();
+  ctx.fillText(sourceLabel, padding, H - 50);
+
+  ctx.font = "600 22px HKSansBold";
+  ctx.textAlign = "right";
+  ctx.fillStyle = "rgba(255,255,255,0.6)";
+  const dateLabel = new Date(item.pubDate).toUTCString().replace("GMT", "UTC").slice(5, 22);
+  ctx.fillText(dateLabel, W - padding, H - 50);
+
+  return await canvas.encode("jpeg", 92);
+}
+
+async function downloadImage(url: string): Promise<{ buffer: Buffer; contentType: string }> {
+  const res = await fetch(url, {
+    headers: { "User-Agent": "Mozilla/5.0 (HK Media Auto Poster)" },
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!res.ok) throw new Error(`Image download failed: ${res.status}`);
+  const contentType = res.headers.get("content-type") || "image/jpeg";
+  const buffer = Buffer.from(await res.arrayBuffer());
+  if (buffer.length < 5000) throw new Error(`Image too small (${buffer.length} bytes)`);
+  return { buffer, contentType };
 }
 
 async function getPageAccessToken(): Promise<string> {
@@ -131,18 +414,11 @@ async function getPageAccessToken(): Promise<string> {
     `https://graph.facebook.com/v22.0/${FACEBOOK_PAGE_ID}?fields=access_token&access_token=${FACEBOOK_TOKEN}`,
   );
   const data = (await res.json()) as any;
-
   if (data.error) {
     console.warn(`[Page] Could not get page token: ${data.error.message}`);
-    console.log(`[Page] Using provided token directly`);
     return FACEBOOK_TOKEN;
   }
-
-  if (data.access_token) {
-    console.log(`[Page] Got page-specific access token`);
-    return data.access_token;
-  }
-
+  if (data.access_token) return data.access_token;
   return FACEBOOK_TOKEN;
 }
 
@@ -150,14 +426,12 @@ async function postToFacebook(
   pageId: string,
   pageAccessToken: string,
   imageBuffer: Buffer,
+  contentType: string,
   caption: string,
 ): Promise<any> {
-  console.log(`[Upload] Uploading image to Facebook...`);
+  const ext = contentType.includes("png") ? "png" : contentType.includes("webp") ? "webp" : "jpg";
   const formData = new FormData();
-  formData.append(
-    "source",
-    new File([imageBuffer], "farmhouse.jpg", { type: "image/jpeg" }),
-  );
+  formData.append("source", new File([imageBuffer], `thumbnail.${ext}`, { type: contentType }));
   formData.append("message", caption);
   formData.append("access_token", pageAccessToken);
 
@@ -166,11 +440,14 @@ async function postToFacebook(
     body: formData,
   });
   const data = (await res.json()) as any;
-  if (data.error) {
-    throw new Error(`Facebook post error: ${data.error.message}`);
-  }
+  if (data.error) throw new Error(`Facebook post error: ${data.error.message}`);
   return data;
 }
+
+let postCount = 0;
+let lastPostTime: string | null = null;
+let lastError: string | null = null;
+let isPosting = false;
 
 async function createAndPublishPost() {
   if (isPosting) {
@@ -181,72 +458,95 @@ async function createAndPublishPost() {
 
   try {
     console.log(`\n${"=".repeat(50)}`);
-    console.log(
-      `[Post #${postCount + 1}] Starting at ${new Date().toLocaleString()}`,
-    );
+    console.log(`[Post #${postCount + 1}] Starting at ${new Date().toLocaleString()}`);
 
-    const { query, theme } = pickTheme();
-    console.log(`[Theme] ${theme.substring(0, 80)}...`);
+    console.log(`[News] Fetching RSS feeds...`);
+    const allNews = await fetchAllNews();
+    console.log(`[News] Got ${allNews.length} weighted items with thumbnails`);
+    if (allNews.length === 0) throw new Error("No news items fetched from any feed");
 
-    // Fetch image, generate caption, and get page token in parallel
-    const [imageBuffer, caption, pageAccessToken] = await Promise.all([
-      fetchFarmhouseImage(query),
-      generateFarmhouseCaption(theme),
-      getPageAccessToken(),
-    ]);
+    let item: NewsItem | null = null;
+    let imageResult: { buffer: Buffer; contentType: string } | null = null;
+    const tried = new Set<string>();
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const candidate = pickNewsItem(allNews.filter((i) => !tried.has(i.link)));
+      if (!candidate) break;
+      tried.add(candidate.link);
+      try {
+        console.log(`[Pick] [${candidate.category}] ${candidate.title.substring(0, 90)}`);
+        imageResult = await downloadImage(candidate.imageUrl);
+        item = candidate;
+        break;
+      } catch (err) {
+        console.warn(`[Image] Skipped (${(err as Error).message}): ${candidate.imageUrl}`);
+      }
+    }
 
-    console.log(`[Caption] ${caption.substring(0, 100)}...`);
+    if (!item || !imageResult) throw new Error("Could not fetch any usable news item with image");
+
+    console.log(`[Image] Source image fetched (${(imageResult.buffer.length / 1024).toFixed(0)} KB, ${imageResult.contentType})`);
+
+    console.log(`[Thumb] Compositing news thumbnail...`);
+    const thumbnailBuffer = await createNewsThumbnail(imageResult.buffer, item);
+    console.log(`[Thumb] Rendered ${(thumbnailBuffer.length / 1024).toFixed(0)} KB JPEG`);
+    await Bun.write("last-thumbnail.jpg", thumbnailBuffer);
+
+    const [caption, pageAccessToken] = await Promise.all([generateNewsCaption(item), getPageAccessToken()]);
+    console.log(`[Caption] ${caption.substring(0, 120).replace(/\n/g, " ")}...`);
 
     const result = await postToFacebook(
       FACEBOOK_PAGE_ID,
       pageAccessToken,
-      imageBuffer,
+      thumbnailBuffer,
+      "image/jpeg",
       caption,
     );
+
+    postedLinks.add(item.link);
+    await savePostedLinks(postedLinks);
+
     postCount++;
     lastPostTime = new Date().toISOString();
-
+    lastError = null;
     const postId = result.post_id || result.id;
     console.log(`[Success] Post published! Post ID: ${postId}`);
     console.log(`[Stats] Total posts: ${postCount}`);
-
-    console.log(`[Next] Next post in 30 minutes`);
+    console.log(`[Next] Next post in ${POST_INTERVAL_MS / 60000} minutes`);
     console.log(`${"=".repeat(50)}\n`);
   } catch (error: any) {
+    lastError = error.message;
     console.error(`[Error] Failed to create post: ${error.message}`);
   } finally {
     isPosting = false;
   }
 }
 
-// Start the auto-posting loop
-console.log("Starting Farmhouse & Garden Auto Poster...");
+console.log("Starting HK Media News Auto Poster...");
 console.log(`Posting every ${POST_INTERVAL_MS / 60000} minutes`);
+console.log(`Loaded ${postedLinks.size} previously posted links`);
 
-// Post immediately on start, then every 30 minutes
 createAndPublishPost();
 setInterval(createAndPublishPost, POST_INTERVAL_MS);
 
-// HTTP server for status monitoring
 Bun.serve({
   port: PORT,
   routes: {
     "/": new Response(
-      JSON.stringify({ status: "Farmhouse & Garden Auto Poster is running" }),
+      JSON.stringify({ status: "HK Media News Auto Poster is running" }),
       { headers: { "Content-Type": "application/json" } },
     ),
     "/status": {
-      GET: () => {
-        return Response.json({
+      GET: () =>
+        Response.json({
           status: "running",
           totalPosts: postCount,
           lastPostTime,
+          lastError,
           nextPostIn: `${Math.round(POST_INTERVAL_MS / 60000)} minutes`,
           isCurrentlyPosting: isPosting,
-          currentThemeIndex: themeIndex,
-          totalThemes: FARMHOUSE_THEMES.length,
-        });
-      },
+          trackedLinks: postedLinks.size,
+          feeds: FEEDS.map((f) => ({ url: f.url, category: f.category, weight: f.weight })),
+        }),
     },
     "/post": {
       POST: async () => {
