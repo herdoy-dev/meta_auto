@@ -199,7 +199,7 @@ async function savePostedLinks(set: Set<string>): Promise<void> {
   await Bun.write(POSTED_DB_PATH, JSON.stringify(arr));
 }
 
-const postedLinks = await loadPostedLinks();
+const postedLinks = new Set<string>();
 
 function pickNewsItem(items: NewsItem[]): NewsItem | null {
   const fresh = items.filter((i) => !postedLinks.has(i.link));
@@ -523,10 +523,15 @@ async function createAndPublishPost() {
 
 console.log("Starting HK Media News Auto Poster...");
 console.log(`Posting every ${POST_INTERVAL_MS / 60000} minutes`);
-console.log(`Loaded ${postedLinks.size} previously posted links`);
 
-createAndPublishPost();
-setInterval(createAndPublishPost, POST_INTERVAL_MS);
+async function startup() {
+  const loaded = await loadPostedLinks();
+  for (const link of loaded) postedLinks.add(link);
+  console.log(`Loaded ${postedLinks.size} previously posted links`);
+  createAndPublishPost();
+  setInterval(createAndPublishPost, POST_INTERVAL_MS);
+}
+startup();
 
 Bun.serve({
   port: PORT,
