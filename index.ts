@@ -300,7 +300,7 @@ const CATEGORY_LABELS: Record<Category, string> = {
 
 async function createNewsThumbnail(imageBuffer: Buffer, item: NewsItem): Promise<Buffer> {
   const W = 1200;
-  const H = 630;
+  const H = 800;
   const canvas = createCanvas(W, H);
   const ctx = canvas.getContext("2d");
 
@@ -430,18 +430,33 @@ async function postToFacebook(
   caption: string,
 ): Promise<any> {
   const ext = contentType.includes("png") ? "png" : contentType.includes("webp") ? "webp" : "jpg";
-  const formData = new FormData();
-  formData.append("source", new File([imageBuffer], `thumbnail.${ext}`, { type: contentType }));
-  formData.append("message", caption);
-  formData.append("access_token", pageAccessToken);
 
-  const res = await fetch(`https://graph.facebook.com/v22.0/${pageId}/photos`, {
+  // Step 1: Upload photo as unpublished
+  const photoForm = new FormData();
+  photoForm.append("source", new File([imageBuffer], `thumbnail.${ext}`, { type: contentType }));
+  photoForm.append("published", "false");
+  photoForm.append("access_token", pageAccessToken);
+
+  const photoRes = await fetch(`https://graph.facebook.com/v22.0/${pageId}/photos`, {
     method: "POST",
-    body: formData,
+    body: photoForm,
   });
-  const data = (await res.json()) as any;
-  if (data.error) throw new Error(`Facebook post error: ${data.error.message}`);
-  return data;
+  const photoData = (await photoRes.json()) as any;
+  if (photoData.error) throw new Error(`Facebook photo upload error: ${photoData.error.message}`);
+
+  // Step 2: Create a feed post with the uploaded photo
+  const feedForm = new FormData();
+  feedForm.append("message", caption);
+  feedForm.append("attached_media[0]", JSON.stringify({ media_fbid: photoData.id }));
+  feedForm.append("access_token", pageAccessToken);
+
+  const feedRes = await fetch(`https://graph.facebook.com/v22.0/${pageId}/feed`, {
+    method: "POST",
+    body: feedForm,
+  });
+  const feedData = (await feedRes.json()) as any;
+  if (feedData.error) throw new Error(`Facebook feed post error: ${feedData.error.message}`);
+  return feedData;
 }
 
 let postCount = 0;
@@ -489,7 +504,7 @@ async function createAndPublishPost() {
     console.log(`[Thumb] Compositing news thumbnail...`);
     const thumbnailBuffer = await createNewsThumbnail(imageResult.buffer, item);
     console.log(`[Thumb] Rendered ${(thumbnailBuffer.length / 1024).toFixed(0)} KB JPEG`);
-    await Bun.write("last-thumbnail.jpg", thumbnailBuffer);
+
 
     const [caption, pageAccessToken] = await Promise.all([generateNewsCaption(item), getPageAccessToken()]);
     console.log(`[Caption] ${caption.substring(0, 120).replace(/\n/g, " ")}...`);
